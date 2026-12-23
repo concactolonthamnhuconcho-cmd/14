@@ -1,0 +1,147 @@
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      so_may:
+        description: "Số máy chạy song song (1-20)"
+        default: "20"
+        type: string
+      phu_de:
+        description: "Chèn phụ đề từng chữ vào hình"
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  GALLIUM_DRIVER: llvmpipe
+  EGL_PLATFORM: surfaceless
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  chuan_bi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.chia.outputs.matrix }}
+      so_doan: ${{ steps.chia.outputs.so_doan }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Giải nén project.zip
+        run: |
+          set -euo pipefail
+          [ -f project.zip ] || { echo "::error::Không thấy project.zip ở thư mục gốc của repo"; exit 1; }
+          unzip -q -o project.zip -d duan
+          for f in render.py requirements.txt film/scenes.py engine/gl.py tools/ghep.py assets/mix.m4a assets/words.json assets/env.npy assets/fonts/Baloo2-ExtraBold.ttf assets/fonts/Anton-Regular.ttf; do
+            [ -s "duan/$f" ] || { echo "::error::project.zip thiếu file $f"; exit 1; }
+          done
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Chia đoạn
+        id: chia
+        env:
+          SO_MAY: ${{ inputs.so_may }}
+        run: |
+          set -euo pipefail
+          case "$SO_MAY" in ''|*[!0-9]*) SO_MAY=20;; esac
+          [ "$SO_MAY" -ge 1 ] || SO_MAY=1
+          [ "$SO_MAY" -le 20 ] || SO_MAY=20
+          python -m pip install -q -r duan/requirements.txt
+          M=$(cd duan && python render.py plan --chunks "$SO_MAY")
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+          echo "so_doan=$SO_MAY" >> "$GITHUB_OUTPUT"
+          echo "Chia $SO_MAY đoạn, tổng $(cd duan && python render.py total) khung"
+
+  ve:
+    needs: chuan_bi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.chuan_bi.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Giải nén project.zip
+        run: unzip -q -o project.zip -d duan
+      - name: Cài thư viện hệ thống
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Cài thư viện Python
+        run: python -m pip install -q -r duan/requirements.txt
+      - name: Vẽ đoạn ${{ matrix.index }}
+        env:
+          DOAN: ${{ matrix.index }}
+          SO_DOAN: ${{ needs.chuan_bi.outputs.so_doan }}
+          PHU_DE: ${{ inputs.phu_de }}
+        run: |
+          set -euo pipefail
+          mkdir -p ra
+          TEN=$(printf 'doan_%02d.mp4' "$DOAN")
+          THEM=""
+          if [ "$PHU_DE" = "true" ]; then THEM="--subs"; fi
+          cd duan
+          python render.py chunk --index "$DOAN" --chunks "$SO_DOAN" --size 1080x1920 --out "../ra/$TEN" $THEM
+      - uses: actions/upload-artifact@v6
+        with:
+          name: doan-${{ matrix.index }}
+          path: ra/*.mp4
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  ghep:
+    needs: [chuan_bi, ve]
+    if: ${{ always() && needs.chuan_bi.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Giải nén project.zip
+        run: unzip -q -o project.zip -d duan
+      - name: Cài ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Cài thư viện Python
+        run: python -m pip install -q -r duan/requirements.txt
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: doan-*
+          path: doan
+          merge-multiple: true
+      - name: Ghép, kiểm tra số khung, gắn tiếng
+        env:
+          SO_DOAN: ${{ needs.chuan_bi.outputs.so_doan }}
+        run: python duan/tools/ghep.py doan "$SO_DOAN" cho-biet-noi.mp4
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: video-cho-biet-noi
+          path: cho-biet-noi.mp4
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+      - name: Dọn các đoạn tạm
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name|startswith("doan-")) | .id' | while read -r id; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || true
+          done
